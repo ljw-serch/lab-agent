@@ -14,15 +14,19 @@ from app.common.response import PageResponse
 from app.schemas.reservation import ReservationCreateRequest, ReservationResponse
 
 
-def create_reservation(db: Session, current_user: User, data: ReservationCreateRequest):
-    """创建预约记录"""
+def validate_reservation(db: Session, current_user: User, data: ReservationCreateRequest) -> Lab:
+    """校验预约参数，只读不写库。
+
+    创建预约与「待确认操作」共用同一套校验，避免两处规则不一致；
+    用户确认后真正执行时会再次调用，保证等待期间被别人占用的时段不会漏判。
+    """
     now = datetime.now()
     current_date = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M")
     if data.date < current_date:
         raise BusinessException(message="预约日期不能小于当前的日期")
-    if data.end_time < data.start_time:
-        raise BusinessException(message="预约的结束时间不能小于开始时间")
+    if data.end_time <= data.start_time:
+        raise BusinessException(message="预约的结束时间必须晚于开始时间")
     if data.date == current_date and data.start_time < current_time:
         raise BusinessException(message="预约开始时间不能小于当前的时间")
     lab = db.query(Lab).filter(Lab.id == data.lab_id).first()
@@ -63,6 +67,13 @@ def create_reservation(db: Session, current_user: User, data: ReservationCreateR
     if res:
         raise BusinessException(message="该时段已预约")
 
+    return lab
+
+
+def create_reservation(db: Session, current_user: User, data: ReservationCreateRequest):
+    """创建预约记录（仅由用户确认待确认操作后调用）"""
+    validate_reservation(db, current_user, data)
+
     resvervation_model = Reservation(
         user_id=current_user.id,
         lab_id=data.lab_id,
@@ -75,6 +86,8 @@ def create_reservation(db: Session, current_user: User, data: ReservationCreateR
     )
     db.add(resvervation_model)
     db.commit()
+    db.refresh(resvervation_model)
+    return resvervation_model
 
 
 def get_reservation_page_list(
@@ -109,8 +122,10 @@ def get_reservation_page_list(
     return PageResponse(list=result, total=total)
 
 
-def cancel_reservation(db: Session, current_user: User, reservation_id: int):
-    """学生取消预约"""
+def get_cancellable_reservation(
+    db: Session, current_user: User, reservation_id: int
+) -> Reservation:
+    """校验某条预约是否允许被当前用户取消，只读不写库。"""
     item = db.query(Reservation).filter(Reservation.id == reservation_id).first()
     if not item:
         raise BusinessException(message="预约记录不存在")
@@ -118,6 +133,12 @@ def cancel_reservation(db: Session, current_user: User, reservation_id: int):
         raise BusinessException(message="无权限", code=403)
     if item.status != 0:
         raise BusinessException(message="当前状态无法取消")
+    return item
+
+
+def cancel_reservation(db: Session, current_user: User, reservation_id: int):
+    """学生取消预约（仅由用户确认待确认操作后调用）"""
+    item = get_cancellable_reservation(db, current_user, reservation_id)
     item.status = 3
     db.commit()
 

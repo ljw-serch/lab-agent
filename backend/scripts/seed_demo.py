@@ -31,6 +31,7 @@ from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.models.equipment import Equipment  # noqa: E402
 from app.models.lab import Lab  # noqa: E402
 from app.models.reservation import Reservation  # noqa: E402
+from app.models.pending_action import PendingAction  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.utils.password import hash_password  # noqa: E402
 

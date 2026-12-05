@@ -34,6 +34,7 @@ if "app.services.kb_service" not in sys.modules:
 from app.database import Base  # noqa: E402
 from app.models.equipment import Equipment  # noqa: E402
 from app.models.lab import Lab  # noqa: E402
+from app.models.pending_action import PendingAction  # noqa: E402
 from app.models.reservation import Reservation  # noqa: E402
 from app.models.user import User  # noqa: E402
 

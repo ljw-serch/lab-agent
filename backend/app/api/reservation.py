@@ -6,7 +6,7 @@ from app.database import get_db
 from app.dependencies.auth import get_current_user, get_current_admin
 from app.models.user import User
 from app.schemas.reservation import ReservationCreateRequest, AuditReservationRequest
-from app.services import reservation_service
+from app.services import confirmation_service, reservation_service
 
 router = APIRouter(prefix="/reservation", tags=["预约相关接口"])
 
@@ -54,3 +54,40 @@ def audit_reservation(
 ):
     reservation_service.audit_reservation(db, reservation_id, data.status)
     return Response.success()
+
+
+@router.post("/pending/{pending_id}/confirm")
+def confirm_pending_action(
+    pending_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """用户显式确认 Agent 生成的待确认操作，后端校验后真正执行。"""
+    item = confirmation_service.confirm_pending_action(db, current_user, pending_id)
+    return Response.success(
+        message="操作已执行",
+        data={
+            "pending_id": item.id,
+            "action_type": item.action_type,
+            "reservation_id": item.executed_reservation_id,
+            "status": item.status,
+        },
+    )
+
+
+@router.post("/pending/{pending_id}/reject")
+def reject_pending_action(
+    pending_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """用户拒绝 Agent 生成的待确认操作，不会产生任何预约变更。"""
+    item = confirmation_service.reject_pending_action(db, current_user, pending_id)
+    return Response.success(
+        message="已拒绝该待确认操作",
+        data={
+            "pending_id": item.id,
+            "action_type": item.action_type,
+            "status": item.status,
+        },
+    )

@@ -12,6 +12,7 @@ import json
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.models.pending_action import PendingAction
 from app.models.reservation import Reservation
 from app.services import agent_service, agent_tools
 
@@ -35,7 +36,7 @@ def test_build_tools_exposes_expected_tool_names(db, student):
     } == names
 
 
-def test_create_reservation_tool_persists_pending_record(db, student, lab, tomorrow):
+def test_create_reservation_tool_creates_pending_action(db, student, lab, tomorrow):
     tools = _tools(db, student)
 
     raw = tools["create_lab_reservation"].invoke(
@@ -50,25 +51,30 @@ def test_create_reservation_tool_persists_pending_record(db, student, lab, tomor
     payload = json.loads(raw)
 
     assert payload["ok"] is True
-    assert "等待管理员审核" in payload["message"]
-    item = db.query(Reservation).one()
+    assert payload["needs_confirmation"] is True
+    assert payload["pending_id"] > 0
+    assert "待确认" in payload["message"]
+
+    # 关键：工具调用本身不得产生预约，只能产生待确认操作
+    assert db.query(Reservation).count() == 0
+    item = db.query(PendingAction).one()
     assert item.user_id == student.id
+    assert item.action_type == "create_reservation"
     assert item.status == 0
-    assert item.remark == "课程实验"
+    assert json.loads(item.payload)["remark"] == "课程实验"
 
 
 def test_create_reservation_tool_returns_error_instead_of_raising(
-    db, student, lab, tomorrow
+    db, student, lab, tomorrow, add_reservation
 ):
-    tools = _tools(db, student)
-    tools["create_lab_reservation"].invoke(
-        {
-            "lab_id": lab.id,
-            "date": tomorrow,
-            "start_time": "09:00",
-            "end_time": "11:00",
-        }
+    add_reservation(
+        user_id=student.id,
+        lab_id=lab.id,
+        date=tomorrow,
+        start_time="09:00",
+        end_time="11:00",
     )
+    tools = _tools(db, student)
 
     raw = tools["create_lab_reservation"].invoke(
         {
@@ -83,6 +89,7 @@ def test_create_reservation_tool_returns_error_instead_of_raising(
     assert payload["ok"] is False
     assert "该时段已预约" in payload["error"]
     assert db.query(Reservation).count() == 1
+    assert db.query(PendingAction).count() == 0
 
 
 def test_create_reservation_tool_reports_missing_lab(db, student, tomorrow):
@@ -117,9 +124,10 @@ def test_cancel_reservation_tool_refuses_other_users_record(
     assert "取消预约失败" in text
     db.refresh(item)
     assert item.status == 0
+    assert db.query(PendingAction).count() == 0
 
 
-def test_cancel_reservation_tool_cancels_own_pending_record(
+def test_cancel_reservation_tool_creates_pending_action(
     db, student, lab, tomorrow, add_reservation
 ):
     item = add_reservation(
@@ -131,11 +139,17 @@ def test_cancel_reservation_tool_cancels_own_pending_record(
     )
     tools = _tools(db, student)
 
-    text = tools["cancel_lab_reservation"].invoke({"reservation_id": item.id})
+    payload = json.loads(
+        tools["cancel_lab_reservation"].invoke({"reservation_id": item.id})
+    )
 
-    assert "取消成功" in text
+    assert payload["ok"] is True
+    assert payload["needs_confirmation"] is True
+    assert payload["action_type"] == "cancel_reservation"
+    # 关键：工具调用后预约仍然有效，必须等用户确认才取消
     db.refresh(item)
-    assert item.status == 3
+    assert item.status == 0
+    assert db.query(PendingAction).count() == 1
 
 
 def test_reservation_list_tool_only_returns_pending(
@@ -177,27 +191,21 @@ def test_search_docs_tool_handles_empty_knowledge_base(db, student):
 # ---------------------------------------------------------------------------
 
 
-def test_system_prompt_requires_explicit_confirmation():
-    """确认约束当前只存在于 System Prompt，测试其关键措辞不被人误删。"""
+def test_system_prompt_describes_backend_confirmation():
+    """提示词要求先复述，并明确确认只能由后端/确认卡片完成。"""
     prompt = agent_service.SYSTEM_PROMPT
 
     assert "在提交预约之前必须向用户复述" in prompt
-    assert "用户没说【确认】【确认预约】" in prompt
-    assert "不要调用 create_lab_reservation" in prompt
-    assert "不要调用 cancel_lab_reservation" in prompt
+    assert "调用 create_lab_reservation 只会生成待确认操作" in prompt
+    assert "确认卡片" in prompt
+    assert "你无法代替用户确认" in prompt
+    assert "绝不能声称" in prompt
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "已知风险：确认环节仅由 System Prompt 约束，代码层没有强制拦截。"
-        "模型一旦直接发起 create_lab_reservation，预约会被真实写入数据库。"
-    ),
-)
 def test_no_side_effect_when_user_has_not_confirmed(
     db, student, lab, tomorrow, monkeypatch
 ):
-    """理想行为：用户只说“帮我预约”而未确认时，不应产生预约记录。"""
+    """用户只说“帮我预约”而未确认时，只能生成待确认操作，不得产生预约记录。"""
 
     class ScriptedChatOpenAI:
         responses = [
@@ -239,4 +247,30 @@ def test_no_side_effect_when_user_has_not_confirmed(
         config={"recursion_limit": 10},
     )
 
+    # 假模型直接发起了写工具，但没有用户确认，后端只能留下待确认记录
     assert db.query(Reservation).count() == 0
+    pending = db.query(PendingAction).one()
+    assert pending.status == 0
+    assert pending.action_type == "create_reservation"
+
+
+def test_tool_output_converts_to_sse_pending_event(db, student, lab, tomorrow):
+    """写工具返回的待确认信息能被转成前端的 pending_action 事件。"""
+    tools = _tools(db, student)
+
+    raw = tools["create_lab_reservation"].invoke(
+        {
+            "lab_id": lab.id,
+            "date": tomorrow,
+            "start_time": "09:00",
+            "end_time": "11:00",
+        }
+    )
+    event = agent_service._pending_action_event(raw)
+
+    assert event is not None
+    assert event["type"] == "pending_action"
+    assert event["pending"]["id"] == json.loads(raw)["pending_id"]
+    assert event["pending"]["summary"]
+    assert agent_service._pending_action_event("不是 JSON") is None
+    assert agent_service._pending_action_event({"ok": True}) is None

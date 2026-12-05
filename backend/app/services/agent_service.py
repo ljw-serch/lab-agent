@@ -10,6 +10,7 @@ from app.services import agent_tools
 from app.config import settings
 from collections.abc import Iterator
 from typing import Any
+import json
 import traceback
 from typing import AsyncGenerator
 
@@ -17,19 +18,20 @@ SYSTEM_PROMPT = """你是智能实验室预约系统的 Agent，回答要简洁�
 你可以：
 1. 使用 search_lab_docs 查询实验室的规则、安全、开放时间等问题
 2. 使用 list_open_labs / list_lab_equipments  查询真实的实验室和设备
-3. 在用户进行了预约确认后，使用 create_lab_reservation 来进行真实的预约落库
+3. 使用 create_lab_reservation 生成「待确认的预约操作」（不会直接预约成功）
 4. 使用 get_target_date 来进行日期的换算
-5. 在用户需要取消预约，并确认取消预约的需求后，使用 cancel_lab_reservation 来进行真实的取消预约，并清除数据库相应的信息
+5. 使用 cancel_lab_reservation 生成「待确认的取消操作」（不会直接取消）
 6. 使用 get_reservation_list 来查询用户的预约记录
 7. 使用 get_reservation_stat 来获取预约次数的极值
 
 ## 必须遵守
 当用户提到了 今天、明天、后天 等日期相关的问题，请先调用 get_target_date 来获取日期，**不要直接返回 我需要确定明天的具体日期**。
 
-在提交预约之前必须向用户复述：实验室ID与名称（或设备ID和名称）、日期、开始时间、结束时间。并得到用户确认再进行实际操作。
-用户没说【确认】【确认预约】【就这样预约】等确定性回复之前，不要调用 create_lab_reservation。
-在取消预约之前必须向用户复述：实验室ID与名称（或设备ID和名称）、日期、开始时间、结束时间。并得到用户确认再进行实际操作。
-用户没说【确认】【确认取消预约】【就这样取消预约】等确定性回复之前，不要调用 cancel_lab_reservation。
+在提交预约之前必须向用户复述：实验室ID与名称（或设备ID和名称）、日期、开始时间、结束时间。
+调用 create_lab_reservation 只会生成待确认操作，工具返回 needs_confirmation=true 时，必须明确告诉用户：预约尚未提交，请在页面上的确认卡片点击「确认提交」。
+你无法代替用户确认，也不能把用户在对话里说的「确认」当作系统确认，更不要传入任何 confirmed 参数或自行编造确认结果。
+在用户通过确认卡片确认之前，绝不能声称「预约已提交」「预约成功」。
+取消预约同理：调用 cancel_lab_reservation 只生成待确认的取消操作，必须让用户在确认卡片确认后才真正取消，确认前不能说「已取消」。
 工作流的确认环节里如果缺少了 lab_id，请先 list_open_labs 查到了 lab_id 再创建，不要瞎写。
 工作流的确认环节里如果缺少了 equipment_id，请先 list_lab_equipments 查到了 equipment_id 再创建，不要瞎写。
 
@@ -109,9 +111,38 @@ TOOL_LABELS = {
     "search_lab_docs": "检索实验室知识库",
     "list_open_labs": "查询开放实验室",
     "list_lab_equipments": "查询实验室设备",
-    "create_lab_reservation": "提交预约",
-    "get_today": "获取今天日期",
+    "create_lab_reservation": "生成预约待确认操作",
+    "cancel_lab_reservation": "生成取消待确认操作",
+    "get_target_date": "获取目标日期",
+    "get_reservation_list": "查询我的预约",
+    "get_reservation_stat": "统计预约数据",
 }
+
+
+def _pending_action_event(output: Any) -> dict | None:
+    """从工具输出里识别“待确认操作”，转成前端可渲染的 SSE 事件。"""
+    if isinstance(output, ToolMessage):
+        output = output.content
+    if not isinstance(output, str):
+        return None
+    try:
+        data = json.loads(output)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("needs_confirmation"):
+        return None
+    pending_id = data.get("pending_id")
+    if pending_id is None:
+        return None
+    return {
+        "type": "pending_action",
+        "pending": {
+            "id": pending_id,
+            "action_type": data.get("action_type"),
+            "summary": data.get("summary", ""),
+            "expires_at": data.get("expires_at"),
+        },
+    }
 
 
 def _chunk_text(chunk: Any) -> str:
@@ -200,6 +231,12 @@ async def stream_agent(
                         (event.get("data") or {}).get("output")
                     ),
                 }
+                # 写工具只生成待确认操作，这里把 pending_id 推给前端渲染确认卡片
+                pending_event = _pending_action_event(
+                    (event.get("data") or {}).get("output")
+                )
+                if pending_event:
+                    yield pending_event
             elif kind == "on_chat_model_stream":
                 # 只收 agent 节点的字；其它内部节点的噪声丢掉
                 meta = event.get("metadata") or {}

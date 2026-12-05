@@ -382,7 +382,7 @@ def test_end_before_start_rejected(db, student, lab, tomorrow):
             end_time="10:00",
         )
 
-    assert "预约的结束时间不能小于开始时间" in exc.value.message
+    assert "预约的结束时间必须晚于开始时间" in exc.value.message
     assert _count(db) == 0
 
 
@@ -466,13 +466,9 @@ def test_past_time_today_rejected(db, student, lab, monkeypatch):
     assert "预约开始时间不能小于当前的时间" in exc.value.message
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="已知业务缺陷：仅校验 end_time < start_time，start_time == end_time 的零时长预约会被写入数据库",
-)
 def test_zero_length_reservation_rejected(db, student, lab, tomorrow):
-    """边界用例：开始时间等于结束时间的预约没有实际意义，应被拒绝。"""
-    with pytest.raises(BusinessException):
+    """边界用例：开始时间等于结束时间的预约没有实际意义，必须被拒绝。"""
+    with pytest.raises(BusinessException) as exc:
         _create(
             db,
             student,
@@ -482,4 +478,5 @@ def test_zero_length_reservation_rejected(db, student, lab, tomorrow):
             end_time="10:00",
         )
 
+    assert "必须晚于开始时间" in exc.value.message
     assert _count(db) == 0

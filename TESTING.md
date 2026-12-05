@@ -1,6 +1,6 @@
 # 测试说明（TESTING）
 
-本文记录 lab-agent 后端基础自动化测试的框架、运行方式、覆盖场景与**真实执行结果**。
+本文记录 lab-agent 后端自动化测试的框架、运行方式、覆盖场景与**真实执行结果**，以及 2026-12-05 两个业务缺陷的修复与回归验证。
 
 > 测试只使用内存 SQLite，不连接 `.env` 中配置的 MySQL，也不调用真实大模型 API。
 
@@ -25,123 +25,176 @@ cd backend
 
 ```bash
 .venv/bin/python -m pytest tests/test_reservation_conflict.py -v
+.venv/bin/python -m pytest tests/test_confirmation.py -v
 .venv/bin/python -m pytest tests/test_agent_tools.py -v
+```
+
+前端改动可用构建校验（不启动服务）：
+
+```bash
+cd frontend
+npm run build
 ```
 
 ## 3. 测试文件
 
-| 文件 | 覆盖内容 |
-| --- | --- |
-| `tests/conftest.py` | 内存库、学生/管理员、开放/关闭实验室、正常/维修设备、预约数据工厂 |
-| `tests/test_reservation_conflict.py` | 时间重叠、首尾相接、状态对冲突的影响、实验室关闭、设备维修、开放时间边界、参数校验 |
-| `tests/test_reservation_flow.py` | 取消预约、管理员审核、列表权限、状态流转、管理员接口鉴权 |
-| `tests/test_agent_tools.py` | Agent 工具落库、失败降级、越权取消、确认护栏 |
+| 文件 | 用例数 | 覆盖内容 |
+| --- | --- | --- |
+| `tests/conftest.py` | - | 内存库、学生/管理员、开放/关闭实验室、正常/维修设备、预约数据工厂 |
+| `tests/test_reservation_conflict.py` | 22 | 时间重叠、首尾相接、状态对冲突的影响、实验室关闭、设备维修、开放时间边界、参数校验、零时长预约 |
+| `tests/test_reservation_flow.py` | 15 | 取消预约、管理员审核、列表权限、状态流转、管理员接口鉴权 |
+| `tests/test_agent_tools.py` | 11 | Agent 工具落库边界、失败降级、越权取消、提示词约束、SSE 待确认事件 |
+| `tests/test_confirmation.py` | 16 | 人工确认（HITL）：未确认、确认执行、拒绝、越权、重复确认、参数篡改、过期、确认时二次冲突校验 |
 
-## 4. 执行结果（2026-12-05）
+## 4. 修复前的缺陷与测试表现
+
+修复前共 47 条用例：45 通过、0 失败、**2 条 xfail**。两条 xfail 都用 `--runxfail` 单独复核过，失败原因是业务行为不符合预期，不是测试代码报错。
+
+### 缺陷 1：零时长预约可以落库
+
+- 原代码：`reservation_service.create_reservation` 只判断 `data.end_time < data.start_time`。
+- 表现：`10:00–10:00` 通过全部校验并写入数据库。
+- 对应测试：`test_zero_length_reservation_rejected`（原 xfail，报错为 `DID NOT RAISE BusinessException`）。
+
+### 缺陷 2：Agent 未确认就真的预约
+
+- 原代码：`create_lab_reservation` / `cancel_lab_reservation` 工具直接调用写库服务，确认约束只写在 `SYSTEM_PROMPT` 里。
+- 表现：用脚本化假模型直接发出 `create_lab_reservation` tool_call（用户话术中没有确认），预约被真实写入，`Reservation.count() == 1`。
+- 对应测试：`test_no_side_effect_when_user_has_not_confirmed`（原 xfail，断言 `1 == 0` 失败）。
+
+## 5. 修复方案与涉及文件
+
+### 5.1 零时长预约
+
+- `app/services/reservation_service.py`：校验改为 `end_time <= start_time`，错误文案统一为“预约的结束时间必须晚于开始时间”。
+- 同时把校验逻辑抽成只读的 `validate_reservation()`，创建与待确认操作共用同一套规则，避免两处规则漂移。
+- `create_reservation()` 在写入后返回预约对象，供确认流程记录 `executed_reservation_id`。
+
+### 5.2 人工确认（HITL）
+
+核心原则：**模型只能“提议”，不能“执行”**。确认由独立的用户操作接口触发，不经过模型。
+
+新增 `pending_actions` 表（`app/models/pending_action.py`）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `user_id` | 发起人，确认时校验归属 |
+| `action_type` | `create_reservation` / `cancel_reservation` |
+| `payload` | 规范化 JSON（字段排序、紧凑分隔符） |
+| `payload_hash` | payload 的 SHA-256，确认前用 `hmac.compare_digest` 比对 |
+| `summary` | 给用户复述的确认摘要 |
+| `status` | 0 待确认、1 已执行、2 已拒绝、3 被替代、4 已过期、5 执行失败 |
+| `expires_at` | 默认 10 分钟有效期 |
+| `executed_reservation_id` | 执行成功后关联的预约 ID |
+
+新增 `app/services/confirmation_service.py`：
+
+1. `create_pending_action()`：只落待确认记录，同一用户同类型的旧待确认记录标记为“被替代”，防止多个卡片互相覆盖。
+2. `confirm_pending_action()`：
+   - 记录存在 → 属于当前用户（否则 403）→ `payload` 与哈希一致（否则 400）→ 状态为待确认 → 未过期；
+   - 用带 `status=0` 条件的 `UPDATE` 抢占记录，重复/并发确认只有一次能成功；
+   - 使用数据库里保存的 `payload` 重新执行 `validate_reservation` 与 `create_reservation`，等待期间时段被占用则标记为“执行失败”并报错；
+   - 执行异常时回写状态 5，不会留下半成品预约。
+3. `reject_pending_action()`：标记拒绝，任何预约表都不写。
+
+改造 `app/services/agent_tools.py`：
+
+- `create_lab_reservation`：先用 `validate_reservation` 做参数/冲突/开放时间校验，再生成待确认操作；返回 `ok=true, needs_confirmation=true, pending_id, summary, expires_at`，不再落预约表。
+- `cancel_lab_reservation`：先用新增的 `get_cancellable_reservation`（只读校验归属与状态）校验，再生成待确认的取消操作，不再直接取消。
+- 工具 schema 不包含 `confirmed` 之类的“授权参数”，模型传了也不会生效（额外参数会被 schema 拒绝，或仍只生成待确认记录）。
+
+改造 `app/services/agent_service.py`：
+
+- System Prompt 说明写工具只会生成待确认操作，模型必须提示用户去确认卡片确认，不得声称“已提交/已取消”，且“无法代替用户确认”。
+- SSE 增加 `pending_action` 事件（`_pending_action_event`），把 `pending_id`、摘要与过期时间推给前端。
+
+新增接口（`app/api/reservation.py`）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/reservation/pending/{pending_id}/confirm` | 登录用户确认，后端校验后执行 |
+| POST | `/api/reservation/pending/{pending_id}/reject` | 登录用户拒绝，不执行 |
+
+两个接口都**不接受预约参数**，身份只来自 JWT；执行时使用数据库中的 payload。
+
+前端（`frontend/src/views/AIChat.vue`、`frontend/src/api/reservation.js`）：收到 `pending_action` 事件后渲染确认卡片，用户点击“确认提交/取消”才调用上述接口；确认前不产生任何预约。
+
+`app/main.py` 与 `scripts/seed_demo.py` 注册新模型，启动时由 `Base.metadata.create_all` 自动创建新表（只新增表，不改动已有表结构，无需迁移）。
+
+## 6. 修复后的真实结果
 
 ```
-cd backend && .venv/bin/python -m pytest tests -v
+cd backend && .venv/bin/python -m pytest tests -q
 
-collected 47 items
-45 passed, 2 xfailed in 1.54s
+64 passed in 1.36s
 ```
 
-| 指标 | 数量 |
-| --- | --- |
-| 用例总数 | 47 |
-| 通过 | 45 |
-| 失败 | 0 |
-| 预期失败（xfail，已确认的业务缺陷） | 2 |
+| 指标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 用例总数 | 47 | 64 |
+| 通过 | 45 | 64 |
+| 失败 | 0 | 0 |
+| 预期失败（xfail） | 2 | 0 |
+| 耗时 | 1.54s | 1.36s |
 
-两个 xfail 用例都用 `--runxfail` 单独复核过：失败原因是业务行为不符合预期，**不是测试代码报错**。
+前端：`npm run build` 构建成功（Vite，`AIChat` 产物正常生成）。
 
-## 5. 场景、预期与实际
+## 7. 新增与调整的测试
 
-### 5.1 预约冲突（`test_reservation_conflict.py`）
+### 7.1 新增 `tests/test_confirmation.py`（16 条）
 
-| # | 场景 | 预期 | 实际 | 结果 |
-| --- | --- | --- | --- | --- |
-| 1 | 已有 09:00–11:00 待审核，再约 10:00–12:00 | 拒绝，提示“该时段已预约” | 与预期一致，记录数仍为 1 | 通过 |
-| 2 | 新预约被已有 09:00–18:00 完全包含 | 拒绝 | 与预期一致 | 通过 |
-| 3 | 已有 09:00–11:00，再约 11:00–13:00 | 允许（首尾相接不算重叠） | 两条记录均写入 | 通过 |
-| 4 | 已有 09:00–11:00，再约 08:00–09:00 | 允许 | 两条记录均写入 | 通过 |
-| 5 | 同时间段不同日期 | 允许 | 两条记录均写入 | 通过 |
-| 6 | 其他用户已占用 09:00–11:00 | 拒绝（冲突判定是全局的） | 与预期一致 | 通过 |
-| 7 | 已取消（status=3）占用 09:00–11:00 | 不阻塞，可重新预约 | 与预期一致 | 通过 |
-| 8 | 已拒绝（status=2）占用同一时段 | 不阻塞 | 与预期一致 | 通过 |
-| 9 | 已通过（status=1）占用同一时段 | 阻塞 | 与预期一致 | 通过 |
-| 10 | 实验室 `status=0` | 拒绝，提示“实验室已关闭” | 与预期一致 | 通过 |
-| 11 | 设备 `status=0`（维修） | 拒绝，提示“实验室设备正在维修” | 与预期一致 | 通过 |
-| 12 | 实验室 ID 不存在 | 拒绝，提示“实验室不存在” | 与预期一致 | 通过 |
-| 13 | 设备 ID 不存在 | 拒绝，提示“实验室设备不存在” | 与预期一致 | 通过 |
-| 14 | 只约实验室 vs 约该实验室的设备，同一时段 | 视为不同资源，均允许 | 与预期一致 | 通过 |
-| 15 | 同一设备同一时段重复预约 | 拒绝 | 与预期一致 | 通过 |
-| 16 | 结束时间早于开始时间 | 拒绝 | 与预期一致 | 通过 |
-| 17 | 预约日期早于今天 | 拒绝 | 与预期一致 | 通过 |
-| 18 | 开始时间早于开放时间 08:00 | 拒绝 | 与预期一致 | 通过 |
-| 19 | 结束时间晚于关闭时间 22:00 | 拒绝 | 与预期一致 | 通过 |
-| 20 | 正好 08:00–22:00（等于开放/关闭时间） | 允许 | 与预期一致 | 通过 |
-| 21 | 今天、开始时间早于当前时刻（固定时钟 10:00，约 09:00） | 拒绝 | 与预期一致 | 通过 |
-| 22 | 开始时间等于结束时间（10:00–10:00） | 应拒绝 | **实际被写入数据库** | 预期失败（xfail） |
+| # | 场景 | 断言要点 | 结果 |
+| --- | --- | --- | --- |
+| 1 | 只生成待确认操作 | `pending.status=0`，预约数 0 | 通过 |
+| 2 | 确认后执行 | 预约落库、`executed_reservation_id` 正确、状态 1 | 通过 |
+| 3 | 工具 → 确认 → 落库 全链路 | 工具调用后预约数为 0，确认后为 1 | 通过 |
+| 4 | 用户拒绝 | 状态 2，预约数 0；拒绝后再确认被拒绝 | 通过 |
+| 5 | 重复拒绝 | 第二次拒绝报“不能重复操作” | 通过 |
+| 6 | 其他用户确认 | 403，记录仍待确认，预约数 0 | 通过 |
+| 7 | 其他用户拒绝 | 403，记录仍待确认 | 通过 |
+| 8 | 重复确认 | 第二次报“不能重复确认”，预约只落 1 条 | 通过 |
+| 9 | 篡改 payload | 哈希校验失败（code=400），不落库，状态仍 0 | 通过 |
+| 10 | 过期确认 | 报“已过期”，状态 4，不落库 | 通过 |
+| 11 | 确认时二次冲突校验 | 等待期间时段被占，确认失败，状态 5 | 通过 |
+| 12 | 新操作替代旧操作 | 旧记录状态 3，确认旧记录报“已失效” | 通过 |
+| 13 | 确认取消预约 | 确认前预约仍有效，确认后 `status=3` | 通过 |
+| 14 | 拒绝取消预约 | 预约保持待审核 | 通过 |
+| 15 | 模型自带 `confirmed=True` | 工具 schema 拒绝/无副作用，预约数 0 | 通过 |
+| 16 | 确认接口身份来源 | 他人确认 403；本人确认成功，返回 `reservation_id` | 通过 |
 
-### 5.2 预约流程与权限（`test_reservation_flow.py`）
+### 7.2 调整的既有测试
 
-| # | 场景 | 预期 | 实际 | 结果 |
-| --- | --- | --- | --- | --- |
-| 1 | 学生取消自己的待审核预约 | status → 3 | 与预期一致 | 通过 |
-| 2 | 学生取消他人的预约 | 拒绝，code=403 | 与预期一致，记录不变 | 通过 |
-| 3 | 取消已通过（status=1）的预约 | 拒绝，提示“当前状态无法取消” | 与预期一致 | 通过 |
-| 4 | 取消不存在的预约 | 拒绝，提示“预约记录不存在” | 与预期一致 | 通过 |
-| 5 | 管理员通过待审核预约 | status → 1 | 与预期一致 | 通过 |
-| 6 | 管理员拒绝待审核预约 | status → 2 | 与预期一致 | 通过 |
-| 7 | 审核状态传 5 | 拒绝，提示“审核状态错误” | 与预期一致 | 通过 |
-| 8 | 审核已处理过的预约 | 拒绝，提示“当前状态不支持审核” | 与预期一致 | 通过 |
-| 9 | 审核不存在的预约 | 拒绝，提示“预约记录不存在” | 与预期一致 | 通过 |
-| 10 | 学生查询列表 | 只看到自己的记录 | 与预期一致（total=1） | 通过 |
-| 11 | 管理员查询列表 | 看到全部记录 | 与预期一致（total=2） | 通过 |
-| 12 | 按 status 过滤 | 只返回对应状态 | 与预期一致 | 通过 |
-| 13 | 学生调用管理员依赖 `get_current_admin` | 拒绝，code=403 | 与预期一致 | 通过 |
-| 14 | 管理员调用 `get_current_admin` | 放行 | 与预期一致 | 通过 |
-| 15 | 列表区分“实验室 / 设备”类型 | 两种类型都能标记 | 与预期一致 | 通过 |
+| 测试 | 调整原因 | 调整后断言 |
+| --- | --- | --- |
+| `test_zero_length_reservation_rejected` | 缺陷已修复 | 移除 xfail，断言“必须晚于开始时间”且不落库 |
+| `test_end_before_start_rejected` | 校验文案统一 | 断言新文案“预约的结束时间必须晚于开始时间” |
+| `test_no_side_effect_when_user_has_not_confirmed` | 缺陷已修复 | 移除 xfail，预约数 0，且生成 1 条待确认记录 |
+| `test_create_reservation_tool_creates_pending_action` | 工具不再直接写预约 | 预约数 0、待确认记录 1、备注进入 payload |
+| `test_create_reservation_tool_returns_error_instead_of_raising` | 冲突场景改为预置真实预约 | 返回 `ok=false`，不新增预约或待确认 |
+| `test_cancel_reservation_tool_creates_pending_action` | 工具不再直接取消 | 预约仍为待审核，生成取消待确认记录 |
+| `test_system_prompt_describes_backend_confirmation` | 确认机制改为后端强制 | 断言提示词包含“待确认操作”“确认卡片”“无法代替用户确认” |
 
-### 5.3 Agent 工具（`test_agent_tools.py`）
+> 未删除或跳过任何测试，断言只随行为变更同步调整，且没有放宽安全相关断言。
 
-| # | 场景 | 预期 | 实际 | 结果 |
-| --- | --- | --- | --- | --- |
-| 1 | 工具清单 | 8 个工具名称齐全 | 与预期一致 | 通过 |
-| 2 | `create_lab_reservation` 正常调用 | 返回 ok=true，落库 status=0、备注正确 | 与预期一致 | 通过 |
-| 3 | 冲突时再次调用 | 返回 `{"ok": false}` 而不是抛异常，记录不增加 | 与预期一致 | 通过 |
-| 4 | 实验室不存在 | 返回 `{"ok": false, "error": "实验室不存在"}` | 与预期一致 | 通过 |
-| 5 | 取消他人预约 | 返回“取消预约失败”，记录保持待审核 | 与预期一致 | 通过 |
-| 6 | 取消自己的待审核预约 | 返回“取消成功”，status → 3 | 与预期一致 | 通过 |
-| 7 | 查询预约汇总 | 只列出待审核记录 | 与预期一致 | 通过 |
-| 8 | 知识库无结果 | 返回“没有检索到相关的资料” | 与预期一致 | 通过 |
-| 9 | System Prompt 确认措辞 | 包含“必须复述”“不要调用 create/cancel_lab_reservation”等约束 | 与预期一致 | 通过 |
-| 10 | 用户只说“帮我预约”未确认，模型直接发出 `create_lab_reservation` | 理想行为：不落库 | **实际写入 1 条预约** | 预期失败（xfail） |
+## 8. 安全边界与验证方式
 
-## 6. 已确认的业务缺陷（未修改业务代码）
+| 风险 | 后端约束 | 验证测试 |
+| --- | --- | --- |
+| 模型未确认就执行 | 写工具只写 `pending_actions` | `test_no_side_effect_when_user_has_not_confirmed`、`test_pending_action_alone_creates_no_reservation` |
+| 模型伪造“已确认” | 工具无 `confirmed` 参数；确认只走独立接口 | `test_tool_cannot_be_bypassed_with_confirmed_argument` |
+| 他人确认我的操作 | 校验 `pending.user_id == current_user.id`，否则 403 | `test_other_user_cannot_confirm`、`test_other_user_cannot_reject`、`test_confirm_endpoint_uses_authenticated_user` |
+| 重复点击确认 | 条件 `UPDATE ... WHERE status=0` 抢占 | `test_confirm_twice_executes_only_once` |
+| 修改待确认参数 | `payload_hash` 常量时间比对；确认接口不收参数；执行时用库内 payload | `test_tampered_payload_fails_integrity_check` |
+| 过期记录被确认 | `expires_at` 校验并写状态 4 | `test_expired_pending_cannot_be_confirmed` |
+| 等待期间时段被抢 | 确认时重新跑完整预约校验 | `test_confirm_rechecks_conflict` |
+| 旧卡片误确认 | 新同类操作把旧记录置为“被替代” | `test_new_pending_supersedes_previous` |
 
-### 缺陷 1：零时长预约可以被创建
+## 9. 仍未覆盖的风险与限制
 
-- 位置：`app/services/reservation_service.py` 第 24 行
-- 代码只判断 `data.end_time < data.start_time`，因此 `09:00–09:00` 这种零时长预约会通过全部校验并落库。
-- 影响：产生无意义的预约记录，占用冲突判断（因为区间判断使用严格不等号，零时长记录实际上永远不会与他人冲突）。
-- 建议修复：改为 `if data.end_time <= data.start_time: raise BusinessException(message="预约的结束时间必须大于开始时间")`。
-- 对应测试：`test_zero_length_reservation_rejected`（xfail strict，修复后该用例会转为通过并提示移除标记）。
-
-### 缺陷 2：预约副作用只靠 System Prompt 约束
-
-- 位置：`app/services/agent_service.py` 的 `SYSTEM_PROMPT` 与 `app/services/agent_tools.py`
-- 现状：提示词要求“用户明确确认后才能调用 `create_lab_reservation` / `cancel_lab_reservation`”，但工具层和 LangGraph 节点没有任何代码级确认校验。
-- 验证方式：用脚本化的假模型直接发出 `create_lab_reservation` tool_call（用户话术中没有确认），预约被真实写入数据库。
-- 影响：模型一旦误判或受到提示词注入，可能在用户未确认时产生真实预约/取消。
-- 建议修复：引入“待确认操作”状态（例如把待执行预约放到会话状态里，只有下一轮用户消息命中确认关键词才真正调用写工具），或在写工具入口校验 `confirm_token`。
-- 对应测试：`test_no_side_effect_when_user_has_not_confirmed`（xfail strict）。
-
-## 7. 本次未覆盖的功能
-
-- 真实 MySQL / Redis 环境下的行为（如字符集、严格模式、并发事务）。
-- FastAPI 路由层（`app/main.py` 导入时会 `create_all` 并连接真实库，因此本套测试直接测 service / 依赖层）。
-- SSE 流式对话（`stream_agent`）的事件顺序与中断处理。
-- 预约超时自动扫描 `expire_pending_reservations`（依赖全局 `SessionLocal`，需单独注入）。
-- 知识库 RAG 检索质量、文件上传、用户注册/登录、JWT 过期与禁用用户。
+- **未做并发压力测试**：条件 UPDATE 的抢占在 SQLite 单测中只能验证逻辑，MySQL 下的真实并发仍需压测确认。
+- **未启动 HTTP 服务做端到端测试**：`app/main.py` 导入即建表并连接真实数据库，本轮确认接口通过直接调用路由函数验证；未覆盖 CORS、网关与 SSE 实际传输。
+- **未验证真实大模型的服从性**：模型仍可能在文字上误报“已提交”，但后端不会因此落库；前端卡片会展示真实状态。
+- **直接调用 `POST /api/reservation` 仍可创建预约**：这是原有的学生手工预约入口，属于用户本人主动操作，不在 Agent 确认机制的范围内；如果要求“所有预约都必须经过确认”，需要把该接口也改成待确认流程。
+- 待确认记录没有定时清理任务，过期记录只在被确认时才更新为“已过期”，表中可能积累历史行。
+- 未覆盖文件上传、用户管理、知识库 RAG 质量、`expire_pending_reservations` 定时任务。
+- 真实 MySQL 严格模式、字符集与索引行为未在测试中验证。

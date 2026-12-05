@@ -39,6 +39,46 @@
 
               <div class="msg-content" v-html="parseMarkdown(item.content)"></div>
             </div>
+
+            <div v-if="item.pending" class="pending-card">
+              <div class="pending-card__head">
+                <el-icon><WarningFilled /></el-icon>
+                <span>
+                  待确认{{ item.pending.action_type === 'cancel_reservation' ? '取消' : '预约' }}操作
+                </span>
+              </div>
+              <div class="pending-card__summary">{{ item.pending.summary }}</div>
+              <div class="pending-card__hint">
+                只有点击确认，后端才会真正执行；{{
+                  item.pending.action_type === 'cancel_reservation' ? '取消' : '提交'
+                }}前不会产生任何变更。
+              </div>
+
+              <div v-if="item.pending.state === 'pending'" class="pending-card__actions">
+                <el-button
+                  type="primary"
+                  size="small"
+                  :loading="item.pending.loading"
+                  @click="handlePending(item, true)"
+                >
+                  确认提交
+                </el-button>
+                <el-button
+                  size="small"
+                  :disabled="item.pending.loading"
+                  @click="handlePending(item, false)"
+                >
+                  取消
+                </el-button>
+              </div>
+              <div
+                v-else
+                class="pending-card__result"
+                :class="item.pending.state"
+              >
+                {{ item.pending.resultText }}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -75,7 +115,8 @@ import { computed, ref, reactive, nextTick } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify' // 过滤危险的 HTML，防止 XSS 攻击
 import { chatStreamApi } from '@/api/ai'
-import { MagicStick, Promotion } from '@element-plus/icons-vue'
+import { confirmPendingActionApi, rejectPendingActionApi } from '@/api/reservation'
+import { MagicStick, Promotion, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useUser } from '@/utils/user'
 
@@ -86,7 +127,7 @@ const messages = ref([
   {
     role: 'assistant',
     content:
-      '你好，我是实验室系统助手。可以问规则和开放实验室，也可以说「帮我预约明天下午的实验室」，确认后我会帮你提交。'
+      '你好，我是实验室系统助手。可以问规则和开放实验室，也可以说「帮我预约明天下午的实验室」。我会先生成待确认操作，你在确认卡片里点击确认后才会真正提交。'
   }
 ])
 const input = ref('')
@@ -140,6 +181,14 @@ const handleSend = async () => {
       } else if (evt.type === 'token') {
         assistant.content += evt.content || '' // 打字机：追加，不是覆盖
         assistant.status = '' // 开始出字后清掉「正在…」，避免叠在一起
+      } else if (evt.type === 'pending_action') {
+        // 后端生成的待确认操作：这里只记录，真正执行要用户点确认
+        assistant.pending = {
+          ...(evt.pending || {}),
+          state: 'pending',
+          loading: false,
+          resultText: ''
+        }
       } else if (evt.type === 'done') {
         assistant.status = ''
         // 注意：不要在这里再 append 一整段正文，否则会双份
@@ -161,6 +210,35 @@ const handleSend = async () => {
   } finally {
     loading.value = false
     assistant.status = ''
+    scrollToBottom()
+  }
+}
+
+// 用户点击确认/取消：身份由 JWT 决定，前端不再传任何预约参数
+const handlePending = async (message, confirmed) => {
+  const pending = message.pending
+  if (!pending || pending.state !== 'pending' || pending.loading) return
+
+  pending.loading = true
+  try {
+    if (confirmed) {
+      await confirmPendingActionApi(pending.id)
+      pending.state = 'confirmed'
+      pending.resultText =
+        pending.action_type === 'cancel_reservation'
+          ? '已确认，预约已取消'
+          : '已确认，预约已提交，等待管理员审核'
+      ElMessage.success(pending.resultText)
+    } else {
+      await rejectPendingActionApi(pending.id)
+      pending.state = 'rejected'
+      pending.resultText = '已取消该待确认操作，未产生任何变更'
+      ElMessage.info(pending.resultText)
+    }
+  } catch {
+    // 请求拦截器已提示错误；保留待确认状态，允许用户重试
+  } finally {
+    pending.loading = false
     scrollToBottom()
   }
 }
@@ -425,6 +503,55 @@ const parseMarkdown = (text) => {
   font-size: 11px;
   letter-spacing: 0.2px;
   color: #a5afc4;
+}
+
+.pending-card {
+  margin-top: 10px;
+  padding: 14px 16px;
+  border: 1px solid #ffe1b8;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #fffdf7 0%, #fff9ee 100%);
+  box-shadow: 0 12px 26px -24px rgba(180, 120, 20, 0.6);
+}
+
+.pending-card__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #a9690a;
+}
+
+.pending-card__summary {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #4a3a22;
+  word-break: break-all;
+}
+
+.pending-card__hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #a08a68;
+}
+
+.pending-card__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.pending-card__result {
+  margin-top: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1fae83;
+}
+
+.pending-card__result.rejected {
+  color: #98a2b8;
 }
 
 </style>

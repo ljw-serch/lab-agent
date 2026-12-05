@@ -8,10 +8,32 @@ from langchain_core.tools import tool
 
 from app.common.exceptions import BusinessException
 from app.models.lab import Lab
-from app.models.reservation import Reservation
 from app.models.equipment import Equipment
 from app.models.user import User
-from app.services import equipment_service, kb_service, lab_service, reservation_service
+from app.services import (
+    confirmation_service,
+    equipment_service,
+    kb_service,
+    lab_service,
+    reservation_service,
+)
+from app.schemas.reservation import ReservationCreateRequest
+
+
+def _reservation_summary(db: Session, data: ReservationCreateRequest, lab: Lab) -> str:
+    """给用户复述的确认摘要，确认卡片和模型回答共用。"""
+    parts = [f"预约实验室「{lab.name}」(ID {lab.id})"]
+    if data.equipment_id:
+        equipment = (
+            db.query(Equipment).filter(Equipment.id == data.equipment_id).first()
+        )
+        if equipment:
+            parts.append(f"设备「{equipment.name}」(ID {equipment.id})")
+    parts.append(f"日期 {data.date}")
+    parts.append(f"时段 {data.start_time}–{data.end_time}")
+    if data.remark:
+        parts.append(f"备注 {data.remark}")
+    return "，".join(parts)
 
 
 def build_tools(db: Session, current_user: User):
@@ -82,26 +104,35 @@ def build_tools(db: Session, current_user: User):
         equipment_id: int | None = None,
         remark: str | None = None,
     ) -> str:
-        """创建预约单预约实验室或设备"""
+        """创建预约草稿：只生成待用户确认的操作，不会直接产生预约"""
         try:
-            data = Reservation(
-                lab_id=lab_id,
+            data = ReservationCreateRequest(
+                lab_id=int(lab_id),
                 equipment_id=equipment_id,
                 date=date,
                 start_time=start_time,
                 end_time=end_time,
                 remark=remark,
             )
-            reservation_service.create_reservation(db, current_user, data)
+            # 先校验（时段冲突、实验室状态等），避免生成必然失败的确认卡片
+            lab = reservation_service.validate_reservation(db, current_user, data)
+            summary = _reservation_summary(db, data, lab)
+            pending = confirmation_service.create_pending_action(
+                db,
+                current_user,
+                confirmation_service.ACTION_CREATE,
+                data.model_dump(),
+                summary,
+            )
             return json.dumps(
                 {
                     "ok": True,
-                    "message": "预约已提交，请等待管理员审核",
-                    "lab_id": lab_id,
-                    "equipment_id": equipment_id,
-                    "date": date,
-                    "start_time": start_time,
-                    "end_time": end_time,
+                    "needs_confirmation": True,
+                    "pending_id": pending.id,
+                    "action_type": confirmation_service.ACTION_CREATE,
+                    "summary": summary,
+                    "expires_at": pending.expires_at.strftime("%Y-%m-%d %H:%M:%S"),
+                    "message": "已生成待确认预约，尚未提交。请用户在确认卡片中确认。",
                 },
                 ensure_ascii=False,
             )
@@ -129,18 +160,43 @@ def build_tools(db: Session, current_user: User):
     @tool
     def cancel_lab_reservation(reservation_id: int) -> str:
         """
-        取消实验室预约
+        生成取消实验室预约的待确认操作（不会直接取消）
         参数 reservation_id: 预约记录id
         """
         try:
-            reservation_id = int(reservation_id)
-            # 直接调用你截图里面现成的 cancel_reservation
-            reservation_service.cancel_reservation(
-                db=db, current_user=current_user, reservation_id=reservation_id
+            item = reservation_service.get_cancellable_reservation(
+                db=db, current_user=current_user, reservation_id=int(reservation_id)
             )
-            return f"预约ID：{reservation_id} 取消成功"
+            lab_name = item.lab.name if item.lab else item.lab_id
+            summary = (
+                f"取消预约 ID {item.id}，实验室「{lab_name}」，"
+                f"日期 {item.date}，时段 {item.start_time}–{item.end_time}"
+            )
+            pending = confirmation_service.create_pending_action(
+                db,
+                current_user,
+                confirmation_service.ACTION_CANCEL,
+                {"reservation_id": item.id},
+                summary,
+            )
+            return json.dumps(
+                {
+                    "ok": True,
+                    "needs_confirmation": True,
+                    "pending_id": pending.id,
+                    "action_type": confirmation_service.ACTION_CANCEL,
+                    "summary": summary,
+                    "expires_at": pending.expires_at.strftime("%Y-%m-%d %H:%M:%S"),
+                    "message": "已生成待确认的取消操作，尚未取消。请用户在确认卡片中确认。",
+                },
+                ensure_ascii=False,
+            )
+        except BusinessException as exc:
+            return json.dumps(
+                {"ok": False, "error": f"取消预约失败：{exc.message}"},
+                ensure_ascii=False,
+            )
         except Exception as exc:
-            # 捕获业务异常，返回异常信息
             return f"取消预约失败：{str(exc)}"
 
     @tool

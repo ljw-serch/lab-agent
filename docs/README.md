@@ -242,21 +242,21 @@ Reservation.start_time < 本次.end_time  AND  Reservation.end_time > 本次.sta
 | 接口 | `POST /api/ai/chat/stream`（SSE），另有 `POST /api/ai/chat` 整包返回版本 |
 | 工作流 | LangGraph `StateGraph`：`START → agent → (tools_condition) → tools → agent → END`，`recursion_limit=10` |
 | 工具 | `search_lab_docs`、`list_open_labs`、`list_lab_equipments`、`create_lab_reservation`、`get_target_date`、`cancel_lab_reservation`、`get_reservation_list`、`get_reservation_stat` |
-| 安全约束 | 系统提示词要求"提交/取消预约前必须复述实验室 ID 与名称、日期、起止时间，并在用户明确确认后才调用写工具" |
+| 安全约束 | 预约/取消工具只生成"待确认操作"；用户必须在页面确认卡片点击确认，后端校验身份、归属、参数哈希、状态与有效期后才真正执行，模型无法代替用户确认 |
 | 流式事件 | `status`（思考中）、`tool_start` / `tool_end`（工具过程与 200 字预览）、`token`（逐字正文）、`done`、`error` |
 
 > 具体端点、参数与示例见 [docs/接口文档.md](docs/接口文档.md)；架构与流程图见 [docs/系统设计.md](docs/系统设计.md)。
 
 ## 自动化测试
 
-后端包含基于 pytest + 内存 SQLite 的基础自动化测试，覆盖预约冲突（时间重叠、首尾相接、不同预约状态）、实验室关闭与设备维修、取消与审核流转、列表权限，以及 Agent 写工具与确认护栏。测试不会连接 MySQL，也不会调用真实大模型接口。
+后端包含基于 pytest + 内存 SQLite 的自动化测试，覆盖预约冲突（时间重叠、首尾相接、不同预约状态）、零时长等参数边界、实验室关闭与设备维修、取消与审核流转、列表权限，以及 Agent 写工具与人工确认（HITL）全链路。测试不会连接 MySQL，也不会调用真实大模型接口。
 
 ```bash
 cd backend
 .venv/bin/python -m pytest tests -v
 ```
 
-当前结果：47 条用例，45 通过、0 失败、2 条预期失败（xfail，记录真实业务缺陷：零时长预约可落库、Agent 确认仅由提示词约束）。完整场景表与缺陷说明见 [TESTING.md](../TESTING.md)。
+当前结果：64 条用例全部通过（0 失败、0 xfail）。原先记录的两个真实缺陷——零时长预约可落库、Agent 未确认即可落库——已在 `2026-12-05` 修复并转为正常通过用例。完整场景、修复说明与剩余风险见 [TESTING.md](../TESTING.md)，缺陷根因与设计记录见 [docs/TEST_FIXES.md](TEST_FIXES.md)。
 
 ## 常见问题
 
