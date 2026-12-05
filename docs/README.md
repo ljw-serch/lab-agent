@@ -247,6 +247,17 @@ Reservation.start_time < 本次.end_time  AND  Reservation.end_time > 本次.sta
 
 > 具体端点、参数与示例见 [docs/接口文档.md](docs/接口文档.md)；架构与流程图见 [docs/系统设计.md](docs/系统设计.md)。
 
+## 自动化测试
+
+后端包含基于 pytest + 内存 SQLite 的基础自动化测试，覆盖预约冲突（时间重叠、首尾相接、不同预约状态）、实验室关闭与设备维修、取消与审核流转、列表权限，以及 Agent 写工具与确认护栏。测试不会连接 MySQL，也不会调用真实大模型接口。
+
+```bash
+cd backend
+.venv/bin/python -m pytest tests -v
+```
+
+当前结果：47 条用例，45 通过、0 失败、2 条预期失败（xfail，记录真实业务缺陷：零时长预约可落库、Agent 确认仅由提示词约束）。完整场景表与缺陷说明见 [TESTING.md](../TESTING.md)。
+
 ## 常见问题
 
 | 现象 | 排查方向 |
@@ -271,7 +282,7 @@ Reservation.start_time < 本次.end_time  AND  Reservation.end_time > 本次.sta
 - `PUT /api/user/me` 可携带 `role`、`status`，存在越权改角色/解禁的风险，建议在服务层显式剔除。
 - 设备预约不会同时占用实验室（知识库文档声称"约了设备，时段内实验室也占用"，实现未覆盖）。
 - 预约时间以字符串 `YYYY-MM-DD` / `HH:MM` 存储与比较，依赖前端严格补零；跨天时段（如 22:00–次日 02:00）不支持。
-- 无单元测试、无请求日志中间件、无限流；`ai_service.py` 为早期实现，当前路由使用 `agent_service`。
+- 已有 pytest 基础测试（见 [TESTING.md](../TESTING.md)），但无请求日志中间件、无限流；`ai_service.py` 为早期实现，当前路由使用 `agent_service`。
 
 ## 文档索引
 
